@@ -149,4 +149,77 @@ IntrusivePtr<T> make_intrusive(Args&&... args) {
     return IntrusivePtr<T>(new T(std::forward<Args>(args)...), true);
 }
 
+struct PoolStats {
+    std::size_t active_bytes = 0;
+    std::size_t active_allocations = 0;
+    std::size_t cached_bytes = 0;
+    std::size_t cached_blocks = 0;
+    std::size_t total_allocations = 0;
+    std::size_t pool_hits = 0;
+    std::size_t pool_misses = 0;
+    std::size_t peak_active_bytes = 0;
+
+    double hit_rate() const noexcept {
+        if (total_allocations == 0) {
+            return 0.0;
+        }
+        return static_cast<double>(pool_hits) / static_cast<double>(total_allocations);
+    }
+};
+
+class MemoryPool {
+public:
+    static constexpr std::size_t kAlignment = 64;
+    static constexpr std::size_t kMinBucketShift = 6;
+    static constexpr std::size_t kMaxBucketShift = 26;
+    static constexpr std::size_t kNumBuckets = kMaxBucketShift - kMinBucketShift + 1;
+
+    MemoryPool() = default;
+    MemoryPool(const MemoryPool&) = delete;
+    MemoryPool& operator=(const MemoryPool&) = delete;
+    ~MemoryPool();
+
+    static MemoryPool& instance();
+
+    struct Allocation {
+        void* ptr = nullptr;
+        std::size_t allocated_bytes = 0;
+    };
+
+    Allocation allocate(std::size_t bytes);
+    void deallocate(void* ptr, std::size_t allocated_bytes) noexcept;
+    void trim();
+    PoolStats stats() const;
+    void reset_stats();
+
+private:
+    static std::size_t round_up_alignment(std::size_t bytes) noexcept;
+    static int bucket_index_for_bytes(std::size_t bytes, std::size_t& bucket_bytes) noexcept;
+
+    mutable std::mutex mutex_;
+    std::array<std::vector<void*>, kNumBuckets> free_lists_{};
+    PoolStats stats_{};
+    std::atomic<bool> alive_{true};
+};
+
+class Storage : public IntrusiveRefCounted {
+public:
+    explicit Storage(std::size_t size, MemoryPool* pool = &MemoryPool::instance());
+    Storage(const Storage&) = delete;
+    Storage& operator=(const Storage&) = delete;
+    ~Storage() override;
+
+    Scalar* data() noexcept { return data_; }
+    const Scalar* data() const noexcept { return data_; }
+    std::size_t size() const noexcept { return size_; }
+    std::size_t capacity_bytes() const noexcept { return capacity_bytes_; }
+    MemoryPool* pool() const noexcept { return pool_; }
+
+private:
+    Scalar* data_ = nullptr;
+    std::size_t size_ = 0;
+    std::size_t capacity_bytes_ = 0;
+    MemoryPool* pool_ = nullptr;
+};
+
 }
