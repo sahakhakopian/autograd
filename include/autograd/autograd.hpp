@@ -69,4 +69,8 @@ public:
     bool released_ = false;
 };
 
+void run_backward(const IntrusivePtr<TensorImpl>& root,
+                  const Tensor& grad_output,
+                  bool retain_graph = false);
+
 }

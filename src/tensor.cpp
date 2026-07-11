@@ -192,6 +192,22 @@ Tensor& Tensor::retain_grad() {
     return *this;
 }
 
+void Tensor::backward(bool retain_graph) const {
+    ensure_defined(impl_, "backward");
+    if (impl_->numel() != 1) {
+        throw std::runtime_error(
+            "grad can be implicitly created only for scalar outputs (numel == 1); got shape " +
+            format_shape(impl_->shape()));
+    }
+    Tensor grad_out = Tensor::ones(impl_->shape(), false);
+    run_backward(impl_, grad_out, retain_graph);
+}
+
+void Tensor::backward(const Tensor& grad_output, bool retain_graph) const {
+    ensure_defined(impl_, "backward");
+    run_backward(impl_, grad_output, retain_graph);
+}
+
 Scalar* Tensor::data() {
     ensure_defined(impl_, "data");
     if (!impl_->is_contiguous()) {
