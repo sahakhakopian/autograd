@@ -24,6 +24,38 @@ public:
     std::string name() const override { return "CopyIdentityBackward"; }
 };
 
+void format_recursive(std::ostringstream& oss,
+                      const Tensor& t,
+                      std::size_t dim,
+                      std::vector<std::size_t>& idx) {
+    const auto& shape = t.shape();
+    if (dim == shape.size()) {
+        oss << std::setprecision(6) << t.at(idx);
+        return;
+    }
+    oss << "[";
+    std::size_t n = shape[dim];
+    std::size_t limit = (n > 12) ? 6 : n;
+    for (std::size_t i = 0; i < limit; ++i) {
+        if (i > 0) {
+            oss << (dim + 1 < shape.size() ? ",\n" : ", ");
+            if (dim + 1 < shape.size()) {
+                for (std::size_t s = 0; s <= dim; ++s) {
+                    oss << " ";
+                }
+            }
+        }
+        idx[dim] = i;
+        format_recursive(oss, t, dim + 1, idx);
+    }
+    if (n > 12) {
+        oss << ", ..., ";
+        idx[dim] = n - 1;
+        format_recursive(oss, t, dim + 1, idx);
+    }
+    oss << "]";
+}
+
 void ensure_defined(const IntrusivePtr<TensorImpl>& impl, const char* op) {
     if (!impl) {
         throw std::runtime_error(std::string("Undefined tensor in ") + op);
@@ -220,6 +252,94 @@ void Tensor::set_at(const std::vector<std::size_t>& indices, Scalar value) {
     }
     impl_->storage()->data()[off] = value;
     impl_->bump_version();
+}
+
+std::vector<Scalar> Tensor::to_vector() const {
+    ensure_defined(impl_, "to_vector");
+    std::size_t n = impl_->numel();
+    std::vector<Scalar> out(n);
+    if (n == 0) {
+        return out;
+    }
+    if (impl_->is_contiguous()) {
+        const Scalar* ptr = impl_->data_ptr();
+        std::copy(ptr, ptr + n, out.begin());
+    } else {
+        const Scalar* base = impl_->storage()->data();
+        const auto& sh = impl_->shape();
+        const auto& st = impl_->strides();
+        std::size_t off = impl_->offset();
+        for (std::size_t i = 0; i < n; ++i) {
+            out[i] = base[detail::flat_to_offset(i, sh, st, off)];
+        }
+    }
+    return out;
+}
+
+std::string Tensor::to_string() const {
+    if (!impl_) {
+        return "Tensor(undefined)";
+    }
+    std::ostringstream oss;
+    oss << "Tensor(shape=" << format_shape(impl_->shape()) << ", data=";
+    if (impl_->numel() == 0) {
+        oss << "[]";
+    } else {
+        std::vector<std::size_t> idx(impl_->shape().size(), 0);
+        format_recursive(oss, *this, 0, idx);
+    }
+    if (impl_->requires_grad()) {
+        if (impl_->grad_fn()) {
+            oss << ", grad_fn=" << impl_->grad_fn()->name();
+        } else {
+            oss << ", requires_grad=true";
+        }
+    }
+    oss << ")";
+    return oss.str();
+}
+
+std::ostream& operator<<(std::ostream& os, const Tensor& t) {
+    return os << t.to_string();
+}
+
+Tensor Tensor::detach() const {
+    ensure_defined(impl_, "detach");
+    auto detached_impl = make_intrusive<TensorImpl>(
+        impl_->storage(), impl_->shape(), impl_->strides(), impl_->offset(), false, nullptr);
+    return Tensor(std::move(detached_impl));
+}
+
+Tensor Tensor::contiguous() const {
+    ensure_defined(impl_, "contiguous");
+    if (impl_->is_contiguous()) {
+        return *this;
+    }
+    return clone();
+}
+
+Tensor Tensor::clone() const {
+    ensure_defined(impl_, "clone");
+    bool req_grad = GradMode::is_enabled() && impl_->requires_grad();
+    Tensor out = detail::make_contiguous_tensor(impl_->shape(), req_grad);
+    std::size_t n = impl_->numel();
+    Scalar* dst = out.data();
+    if (impl_->is_contiguous()) {
+        const Scalar* src = impl_->data_ptr();
+        std::copy(src, src + n, dst);
+    } else {
+        const Scalar* base = impl_->storage()->data();
+        const auto& sh = impl_->shape();
+        const auto& st = impl_->strides();
+        std::size_t off = impl_->offset();
+        for (std::size_t i = 0; i < n; ++i) {
+            dst[i] = base[detail::flat_to_offset(i, sh, st, off)];
+        }
+    }
+    if (req_grad) {
+        out.impl()->grad_fn_ = std::make_shared<CopyIdentityNode>(impl_);
+    }
+    return out;
 }
 
 void Tensor::bump_version() {
