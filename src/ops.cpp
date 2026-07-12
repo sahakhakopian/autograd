@@ -209,6 +209,151 @@ private:
     Shape b_shape_;
 };
 
+class PowTensorNode : public Node {
+public:
+    PowTensorNode(const Tensor& a, const Tensor& b, const Tensor& out)
+        : a_shape_(a.shape()), b_shape_(b.shape()) {
+        inputs_.push_back(a.impl());
+        inputs_.push_back(b.impl());
+        save_for_backward(a);
+        save_for_backward(b);
+        save_for_backward(out);
+    }
+    std::vector<Tensor> backward(const Tensor& grad_output) override {
+        Tensor a = saved_tensors_[0].unpack();
+        Tensor b = saved_tensors_[1].unpack();
+        Tensor out = saved_tensors_[2].unpack();
+        Tensor ga;
+        if (inputs_[0]->requires_grad()) {
+            Tensor deriv_a = binary_broadcast_apply(a, b, [](Scalar av, Scalar bv) {
+                return (bv == 0.0) ? 0.0 : bv * std::pow(av, bv - 1.0);
+            });
+            ga = unbroadcast(mul(grad_output, deriv_a), a_shape_);
+        }
+        Tensor gb;
+        if (inputs_[1]->requires_grad()) {
+            Tensor log_a = log(a);
+            gb = unbroadcast(mul(grad_output, mul(out, log_a)), b_shape_);
+        }
+        return {ga, gb};
+    }
+    std::string name() const override { return "PowBackward"; }
+
+private:
+    Shape a_shape_;
+    Shape b_shape_;
+};
+
+class PowScalarExpNode : public Node {
+public:
+    PowScalarExpNode(const Tensor& a, Scalar exponent)
+        : exponent_(exponent) {
+        inputs_.push_back(a.impl());
+        save_for_backward(a);
+    }
+    std::vector<Tensor> backward(const Tensor& grad_output) override {
+        if (exponent_ == 0.0) {
+            return {Tensor::zeros(grad_output.shape(), false)};
+        }
+        Tensor a = saved_tensors_[0].unpack();
+        Scalar exp_val = exponent_;
+        Tensor deriv = unary_apply(a, [exp_val](Scalar v) {
+            return exp_val * std::pow(v, exp_val - 1.0);
+        });
+        return {mul(grad_output, deriv)};
+    }
+    std::string name() const override { return "PowScalarExpBackward"; }
+
+private:
+    Scalar exponent_;
+};
+
+class PowScalarBaseNode : public Node {
+public:
+    PowScalarBaseNode(Scalar base, const Tensor& exponent, const Tensor& out)
+        : base_(base) {
+        inputs_.push_back(exponent.impl());
+        save_for_backward(out);
+    }
+    std::vector<Tensor> backward(const Tensor& grad_output) override {
+        Tensor out = saved_tensors_[0].unpack();
+        Scalar log_base = std::log(base_);
+        return {mul(grad_output, mul(out, log_base))};
+    }
+    std::string name() const override { return "PowScalarBaseBackward"; }
+
+private:
+    Scalar base_;
+};
+
+class NegNode : public Node {
+public:
+    explicit NegNode(const Tensor& x) {
+        inputs_.push_back(x.impl());
+    }
+    std::vector<Tensor> backward(const Tensor& grad_output) override {
+        return {neg(grad_output)};
+    }
+    std::string name() const override { return "NegBackward"; }
+};
+
+class ExpNode : public Node {
+public:
+    ExpNode(const Tensor& x, const Tensor& out) {
+        inputs_.push_back(x.impl());
+        save_for_backward(out);
+    }
+    std::vector<Tensor> backward(const Tensor& grad_output) override {
+        Tensor out = saved_tensors_[0].unpack();
+        return {mul(grad_output, out)};
+    }
+    std::string name() const override { return "ExpBackward"; }
+};
+
+class LogNode : public Node {
+public:
+    explicit LogNode(const Tensor& x) {
+        inputs_.push_back(x.impl());
+        save_for_backward(x);
+    }
+    std::vector<Tensor> backward(const Tensor& grad_output) override {
+        Tensor x = saved_tensors_[0].unpack();
+        return {div(grad_output, x)};
+    }
+    std::string name() const override { return "LogBackward"; }
+};
+
+class SqrtNode : public Node {
+public:
+    SqrtNode(const Tensor& x, const Tensor& out) {
+        inputs_.push_back(x.impl());
+        save_for_backward(out);
+    }
+    std::vector<Tensor> backward(const Tensor& grad_output) override {
+        Tensor out = saved_tensors_[0].unpack();
+        return {div(grad_output, mul(out, 2.0))};
+    }
+    std::string name() const override { return "SqrtBackward"; }
+};
+
+class AbsNode : public Node {
+public:
+    explicit AbsNode(const Tensor& x) {
+        inputs_.push_back(x.impl());
+        save_for_backward(x);
+    }
+    std::vector<Tensor> backward(const Tensor& grad_output) override {
+        Tensor x = saved_tensors_[0].unpack();
+        Tensor sign_x = unary_apply(x, [](Scalar v) -> Scalar {
+            if (v > 0.0) return 1.0;
+            if (v < 0.0) return -1.0;
+            return 0.0;
+        });
+        return {mul(grad_output, sign_x)};
+    }
+    std::string name() const override { return "AbsBackward"; }
+};
+
 }
 
 Tensor unbroadcast(const Tensor& grad, const Shape& target_shape) {
@@ -262,6 +407,122 @@ Tensor div(const Tensor& a, const Tensor& b) {
     Tensor out = binary_broadcast_apply(a, b, [](Scalar x, Scalar y) { return x / y; });
     if (GradMode::is_enabled() && (a.requires_grad() || b.requires_grad())) {
         attach_node(out, std::make_shared<DivNode>(a, b), true);
+    }
+    return out;
+}
+
+Tensor pow(const Tensor& a, const Tensor& b) {
+    Tensor out = binary_broadcast_apply(a, b, [](Scalar x, Scalar y) { return std::pow(x, y); });
+    if (GradMode::is_enabled() && (a.requires_grad() || b.requires_grad())) {
+        attach_node(out, std::make_shared<PowTensorNode>(a, b, out), true);
+    }
+    return out;
+}
+
+Tensor add(const Tensor& a, Scalar b) {
+    Tensor out = unary_apply(a, [b](Scalar x) { return x + b; });
+    if (GradMode::is_enabled() && a.requires_grad()) {
+        Tensor b_t = Tensor::scalar(b, false);
+        attach_node(out, std::make_shared<AddNode>(a, b_t), true);
+    }
+    return out;
+}
+
+Tensor add(Scalar a, const Tensor& b) {
+    return add(b, a);
+}
+
+Tensor sub(const Tensor& a, Scalar b) {
+    return add(a, -b);
+}
+
+Tensor sub(Scalar a, const Tensor& b) {
+    Tensor out = unary_apply(b, [a](Scalar y) { return a - y; });
+    if (GradMode::is_enabled() && b.requires_grad()) {
+        Tensor a_t = Tensor::scalar(a, false);
+        attach_node(out, std::make_shared<SubNode>(a_t, b), true);
+    }
+    return out;
+}
+
+Tensor mul(const Tensor& a, Scalar b) {
+    Tensor out = unary_apply(a, [b](Scalar x) { return x * b; });
+    if (GradMode::is_enabled() && a.requires_grad()) {
+        Tensor b_t = Tensor::scalar(b, false);
+        attach_node(out, std::make_shared<MulNode>(a, b_t), true);
+    }
+    return out;
+}
+
+Tensor mul(Scalar a, const Tensor& b) {
+    return mul(b, a);
+}
+
+Tensor div(const Tensor& a, Scalar b) {
+    return mul(a, 1.0 / b);
+}
+
+Tensor div(Scalar a, const Tensor& b) {
+    Tensor out = unary_apply(b, [a](Scalar y) { return a / y; });
+    if (GradMode::is_enabled() && b.requires_grad()) {
+        Tensor a_t = Tensor::scalar(a, false);
+        attach_node(out, std::make_shared<DivNode>(a_t, b), true);
+    }
+    return out;
+}
+
+Tensor pow(const Tensor& a, Scalar exponent) {
+    Tensor out = unary_apply(a, [exponent](Scalar x) { return std::pow(x, exponent); });
+    if (GradMode::is_enabled() && a.requires_grad()) {
+        attach_node(out, std::make_shared<PowScalarExpNode>(a, exponent), true);
+    }
+    return out;
+}
+
+Tensor pow(Scalar base, const Tensor& exponent) {
+    Tensor out = unary_apply(exponent, [base](Scalar y) { return std::pow(base, y); });
+    if (GradMode::is_enabled() && exponent.requires_grad()) {
+        attach_node(out, std::make_shared<PowScalarBaseNode>(base, exponent, out), true);
+    }
+    return out;
+}
+
+Tensor neg(const Tensor& x) {
+    Tensor out = unary_apply(x, [](Scalar v) { return -v; });
+    if (GradMode::is_enabled() && x.requires_grad()) {
+        attach_node(out, std::make_shared<NegNode>(x), true);
+    }
+    return out;
+}
+
+Tensor exp(const Tensor& x) {
+    Tensor out = unary_apply(x, [](Scalar v) { return std::exp(v); });
+    if (GradMode::is_enabled() && x.requires_grad()) {
+        attach_node(out, std::make_shared<ExpNode>(x, out), true);
+    }
+    return out;
+}
+
+Tensor log(const Tensor& x) {
+    Tensor out = unary_apply(x, [](Scalar v) { return std::log(v); });
+    if (GradMode::is_enabled() && x.requires_grad()) {
+        attach_node(out, std::make_shared<LogNode>(x), true);
+    }
+    return out;
+}
+
+Tensor sqrt(const Tensor& x) {
+    Tensor out = unary_apply(x, [](Scalar v) { return std::sqrt(v); });
+    if (GradMode::is_enabled() && x.requires_grad()) {
+        attach_node(out, std::make_shared<SqrtNode>(x, out), true);
+    }
+    return out;
+}
+
+Tensor abs(const Tensor& x) {
+    Tensor out = unary_apply(x, [](Scalar v) { return std::abs(v); });
+    if (GradMode::is_enabled() && x.requires_grad()) {
+        attach_node(out, std::make_shared<AbsNode>(x), true);
     }
     return out;
 }
