@@ -354,6 +354,135 @@ public:
     std::string name() const override { return "AbsBackward"; }
 };
 
+class SumAllNode : public Node {
+public:
+    explicit SumAllNode(const Tensor& x) : input_shape_(x.shape()) {
+        inputs_.push_back(x.impl());
+    }
+    std::vector<Tensor> backward(const Tensor& grad_output) override {
+        return {Tensor::full(input_shape_, grad_output.item(), false)};
+    }
+    std::string name() const override { return "SumAllBackward"; }
+
+private:
+    Shape input_shape_;
+};
+
+class SumDimNode : public Node {
+public:
+    SumDimNode(const Tensor& x, std::size_t dim, bool keepdim)
+        : input_shape_(x.shape()), dim_(dim), keepdim_(keepdim) {
+        inputs_.push_back(x.impl());
+    }
+    std::vector<Tensor> backward(const Tensor& grad_output) override {
+        Tensor g = keepdim_ ? grad_output : unsqueeze(grad_output, static_cast<std::int64_t>(dim_));
+        Tensor ones = Tensor::ones(input_shape_, false);
+        return {mul(g, ones)};
+    }
+    std::string name() const override { return "SumDimBackward"; }
+
+private:
+    Shape input_shape_;
+    std::size_t dim_;
+    bool keepdim_;
+};
+
+class MeanAllNode : public Node {
+public:
+    explicit MeanAllNode(const Tensor& x)
+        : input_shape_(x.shape()), scale_(1.0 / static_cast<Scalar>(x.numel())) {
+        inputs_.push_back(x.impl());
+    }
+    std::vector<Tensor> backward(const Tensor& grad_output) override {
+        return {Tensor::full(input_shape_, grad_output.item() * scale_, false)};
+    }
+    std::string name() const override { return "MeanAllBackward"; }
+
+private:
+    Shape input_shape_;
+    Scalar scale_;
+};
+
+class MeanDimNode : public Node {
+public:
+    MeanDimNode(const Tensor& x, std::size_t dim, bool keepdim)
+        : input_shape_(x.shape()),
+          dim_(dim),
+          keepdim_(keepdim),
+          scale_(1.0 / static_cast<Scalar>(x.shape()[dim])) {
+        inputs_.push_back(x.impl());
+    }
+    std::vector<Tensor> backward(const Tensor& grad_output) override {
+        Tensor g = keepdim_ ? grad_output : unsqueeze(grad_output, static_cast<std::int64_t>(dim_));
+        Tensor scaled = mul(g, scale_);
+        return {mul(scaled, Tensor::ones(input_shape_, false))};
+    }
+    std::string name() const override { return "MeanDimBackward"; }
+
+private:
+    Shape input_shape_;
+    std::size_t dim_;
+    bool keepdim_;
+    Scalar scale_;
+};
+
+class MaxDimNode : public Node {
+public:
+    MaxDimNode(const Tensor& x,
+               std::size_t dim,
+               bool keepdim,
+               std::vector<std::size_t> argmax_indices)
+        : input_shape_(x.shape()),
+          dim_(dim),
+          keepdim_(keepdim),
+          argmax_indices_(std::move(argmax_indices)) {
+        inputs_.push_back(x.impl());
+    }
+
+    std::vector<Tensor> backward(const Tensor& grad_output) override {
+        Tensor g = keepdim_ ? grad_output : unsqueeze(grad_output, static_cast<std::int64_t>(dim_));
+        Tensor grad_in = Tensor::zeros(input_shape_, false);
+        Scalar* dst = grad_in.data();
+        const Strides in_strides = compute_contiguous_strides(input_shape_);
+
+        const Shape& g_shape = g.shape();
+        std::size_t num_slices = g.numel();
+        const Scalar* g_base = g.storage()->data();
+        const Strides& g_strides = g.strides();
+        std::size_t g_off = g.offset();
+
+        for (std::size_t s = 0; s < num_slices; ++s) {
+            std::size_t rem = s;
+            std::ptrdiff_t in_off = 0;
+            std::ptrdiff_t gout_off = static_cast<std::ptrdiff_t>(g_off);
+            for (std::size_t d = g_shape.size(); d > 0; --d) {
+                std::size_t ax = d - 1;
+                std::size_t coord = rem % g_shape[ax];
+                rem /= g_shape[ax];
+                gout_off += static_cast<std::ptrdiff_t>(coord) * g_strides[ax];
+                std::size_t in_coord = (ax == dim_) ? argmax_indices_[s] : coord;
+                in_off += static_cast<std::ptrdiff_t>(in_coord) * in_strides[ax];
+            }
+            dst[in_off] += g_base[gout_off];
+        }
+        return {grad_in};
+    }
+
+    void release_saved_variables() override {
+        argmax_indices_.clear();
+        argmax_indices_.shrink_to_fit();
+        Node::release_saved_variables();
+    }
+
+    std::string name() const override { return "MaxDimBackward"; }
+
+private:
+    Shape input_shape_;
+    std::size_t dim_;
+    bool keepdim_;
+    std::vector<std::size_t> argmax_indices_;
+};
+
 }
 
 Tensor unbroadcast(const Tensor& grad, const Shape& target_shape) {
@@ -523,6 +652,170 @@ Tensor abs(const Tensor& x) {
     Tensor out = unary_apply(x, [](Scalar v) { return std::abs(v); });
     if (GradMode::is_enabled() && x.requires_grad()) {
         attach_node(out, std::make_shared<AbsNode>(x), true);
+    }
+    return out;
+}
+
+Tensor sum(const Tensor& x) {
+    Scalar total = 0.0;
+    std::size_t n = x.numel();
+    if (x.is_contiguous()) {
+        const Scalar* ptr = x.data();
+        for (std::size_t i = 0; i < n; ++i) {
+            total += ptr[i];
+        }
+    } else {
+        const Scalar* base = x.storage()->data();
+        const auto& sh = x.shape();
+        const auto& st = x.strides();
+        std::size_t off = x.offset();
+        for (std::size_t i = 0; i < n; ++i) {
+            total += base[detail::flat_to_offset(i, sh, st, off)];
+        }
+    }
+    Tensor out = Tensor::scalar(total, false);
+    if (GradMode::is_enabled() && x.requires_grad()) {
+        attach_node(out, std::make_shared<SumAllNode>(x), true);
+    }
+    return out;
+}
+
+Tensor sum(const Tensor& x, std::int64_t dim, bool keepdim) {
+    std::size_t d = normalize_dim(dim, x.ndim());
+    const Shape& in_shape = x.shape();
+    Shape out_shape;
+    for (std::size_t i = 0; i < in_shape.size(); ++i) {
+        if (i == d) {
+            if (keepdim) {
+                out_shape.push_back(1);
+            }
+        } else {
+            out_shape.push_back(in_shape[i]);
+        }
+    }
+    Tensor out = Tensor::zeros(out_shape, false);
+    Scalar* dst = out.data();
+    const Strides out_strides_full = [&]() {
+        Shape keepdim_shape = in_shape;
+        keepdim_shape[d] = 1;
+        return compute_contiguous_strides(keepdim_shape);
+    }();
+
+    const Scalar* src_base = x.storage()->data();
+    const Strides& src_strides = x.strides();
+    std::size_t src_off = x.offset();
+    std::size_t n = x.numel();
+    for (std::size_t i = 0; i < n; ++i) {
+        std::size_t rem = i;
+        std::ptrdiff_t s_off = static_cast<std::ptrdiff_t>(src_off);
+        std::ptrdiff_t d_off = 0;
+        for (std::size_t ax = in_shape.size(); ax > 0; --ax) {
+            std::size_t k = ax - 1;
+            std::size_t coord = rem % in_shape[k];
+            rem /= in_shape[k];
+            s_off += static_cast<std::ptrdiff_t>(coord) * src_strides[k];
+            if (k != d) {
+                d_off += static_cast<std::ptrdiff_t>(coord) * out_strides_full[k];
+            }
+        }
+        dst[d_off] += src_base[s_off];
+    }
+
+    if (GradMode::is_enabled() && x.requires_grad()) {
+        attach_node(out, std::make_shared<SumDimNode>(x, d, keepdim), true);
+    }
+    return out;
+}
+
+Tensor mean(const Tensor& x) {
+    if (x.numel() == 0) {
+        throw std::invalid_argument("mean() on empty tensor");
+    }
+    Tensor s = sum(x);
+    Tensor out = Tensor::scalar(s.item() / static_cast<Scalar>(x.numel()), false);
+    if (GradMode::is_enabled() && x.requires_grad()) {
+        attach_node(out, std::make_shared<MeanAllNode>(x), true);
+    }
+    return out;
+}
+
+Tensor mean(const Tensor& x, std::int64_t dim, bool keepdim) {
+    std::size_t d = normalize_dim(dim, x.ndim());
+    if (x.size(static_cast<std::int64_t>(d)) == 0) {
+        throw std::invalid_argument("mean() on zero-length dimension");
+    }
+    Tensor s;
+    {
+        NoGradGuard ng;
+        s = sum(x, dim, keepdim);
+    }
+    Scalar inv_count = 1.0 / static_cast<Scalar>(x.shape()[d]);
+    Tensor out = unary_apply(s, [inv_count](Scalar v) { return v * inv_count; });
+    if (GradMode::is_enabled() && x.requires_grad()) {
+        attach_node(out, std::make_shared<MeanDimNode>(x, d, keepdim), true);
+    }
+    return out;
+}
+
+Tensor max(const Tensor& x, std::int64_t dim, bool keepdim) {
+    std::size_t d = normalize_dim(dim, x.ndim());
+    const Shape& in_shape = x.shape();
+    if (in_shape[d] == 0) {
+        throw std::invalid_argument("max() on zero-length dimension");
+    }
+    Shape keepdim_shape = in_shape;
+    keepdim_shape[d] = 1;
+    Shape out_shape;
+    for (std::size_t i = 0; i < in_shape.size(); ++i) {
+        if (i == d) {
+            if (keepdim) {
+                out_shape.push_back(1);
+            }
+        } else {
+            out_shape.push_back(in_shape[i]);
+        }
+    }
+
+    Tensor out = Tensor::full(out_shape, -std::numeric_limits<Scalar>::infinity(), false);
+    std::size_t num_slices = out.numel();
+    std::vector<std::size_t> argmax_indices(num_slices, 0);
+    Scalar* dst = out.data();
+
+    const Strides out_strides_full = compute_contiguous_strides(keepdim_shape);
+    const Scalar* src_base = x.storage()->data();
+    const Strides& src_strides = x.strides();
+    std::size_t src_off = x.offset();
+
+    for (std::size_t s = 0; s < num_slices; ++s) {
+        std::size_t rem = s;
+        std::ptrdiff_t base_s_off = static_cast<std::ptrdiff_t>(src_off);
+        std::ptrdiff_t d_off = 0;
+        for (std::size_t ax = in_shape.size(); ax > 0; --ax) {
+            std::size_t k = ax - 1;
+            std::size_t coord = rem % keepdim_shape[k];
+            rem /= keepdim_shape[k];
+            if (k != d) {
+                base_s_off += static_cast<std::ptrdiff_t>(coord) * src_strides[k];
+                d_off += static_cast<std::ptrdiff_t>(coord) * out_strides_full[k];
+            }
+        }
+        Scalar best_val = src_base[base_s_off];
+        std::size_t best_idx = 0;
+        for (std::size_t j = 1; j < in_shape[d]; ++j) {
+            Scalar v = src_base[base_s_off + static_cast<std::ptrdiff_t>(j) * src_strides[d]];
+            if (v > best_val) {
+                best_val = v;
+                best_idx = j;
+            }
+        }
+        dst[d_off] = best_val;
+        argmax_indices[d_off] = best_idx;
+    }
+
+    if (GradMode::is_enabled() && x.requires_grad()) {
+        attach_node(out,
+                    std::make_shared<MaxDimNode>(x, d, keepdim, std::move(argmax_indices)),
+                    true);
     }
     return out;
 }
