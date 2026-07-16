@@ -128,6 +128,18 @@ public:
                        Scalar high = 1.0,
                        bool requires_grad = false);
 
+    Tensor reshape(const std::vector<std::int64_t>& new_shape) const;
+    Tensor transpose(std::int64_t dim0, std::int64_t dim1) const;
+    Tensor t() const;
+    Tensor permute(const std::vector<std::int64_t>& dims) const;
+    Tensor squeeze(std::int64_t dim) const;
+    Tensor unsqueeze(std::int64_t dim) const;
+    Tensor slice(std::int64_t dim, std::size_t start, std::size_t end) const;
+    Tensor sum() const;
+    Tensor sum(std::int64_t dim, bool keepdim = false) const;
+    Tensor mean() const;
+    Tensor mean(std::int64_t dim, bool keepdim = false) const;
+
 private:
     IntrusivePtr<TensorImpl> impl_;
 };

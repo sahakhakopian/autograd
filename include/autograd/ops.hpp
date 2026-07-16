@@ -39,6 +39,14 @@ Tensor mean(const Tensor& x);
 Tensor mean(const Tensor& x, std::int64_t dim, bool keepdim = false);
 Tensor max(const Tensor& x, std::int64_t dim, bool keepdim = false);
 
+Tensor reshape(const Tensor& x, const std::vector<std::int64_t>& new_shape);
+Tensor transpose(const Tensor& x, std::int64_t dim0, std::int64_t dim1);
+Tensor t(const Tensor& x);
+Tensor permute(const Tensor& x, const std::vector<std::int64_t>& dims);
+Tensor squeeze(const Tensor& x, std::int64_t dim);
+Tensor unsqueeze(const Tensor& x, std::int64_t dim);
+Tensor slice(const Tensor& x, std::int64_t dim, std::size_t start, std::size_t end);
+
 inline Tensor operator+(const Tensor& a, const Tensor& b) { return add(a, b); }
 inline Tensor operator+(const Tensor& a, Scalar b) { return add(a, b); }
 inline Tensor operator+(Scalar a, const Tensor& b) { return add(a, b); }

@@ -483,6 +483,123 @@ private:
     std::vector<std::size_t> argmax_indices_;
 };
 
+class ReshapeNode : public Node {
+public:
+    ReshapeNode(const Tensor& x) : input_shape_(x.shape()) {
+        inputs_.push_back(x.impl());
+    }
+    std::vector<Tensor> backward(const Tensor& grad_output) override {
+        return {reshape(grad_output, shape_to_i64(input_shape_))};
+    }
+    std::string name() const override { return "ReshapeBackward"; }
+
+private:
+    Shape input_shape_;
+};
+
+class TransposeNode : public Node {
+public:
+    TransposeNode(const Tensor& x, std::size_t d0, std::size_t d1)
+        : d0_(d0), d1_(d1) {
+        inputs_.push_back(x.impl());
+    }
+    std::vector<Tensor> backward(const Tensor& grad_output) override {
+        return {transpose(grad_output,
+                          static_cast<std::int64_t>(d0_),
+                          static_cast<std::int64_t>(d1_))};
+    }
+    std::string name() const override { return "TransposeBackward"; }
+
+private:
+    std::size_t d0_;
+    std::size_t d1_;
+};
+
+class PermuteNode : public Node {
+public:
+    PermuteNode(const Tensor& x, const std::vector<std::size_t>& dims)
+        : inv_dims_(dims.size()) {
+        inputs_.push_back(x.impl());
+        for (std::size_t i = 0; i < dims.size(); ++i) {
+            inv_dims_[dims[i]] = static_cast<std::int64_t>(i);
+        }
+    }
+    std::vector<Tensor> backward(const Tensor& grad_output) override {
+        return {permute(grad_output, inv_dims_)};
+    }
+    std::string name() const override { return "PermuteBackward"; }
+
+private:
+    std::vector<std::int64_t> inv_dims_;
+};
+
+class SqueezeNode : public Node {
+public:
+    SqueezeNode(const Tensor& x, std::size_t dim) : dim_(dim) {
+        inputs_.push_back(x.impl());
+    }
+    std::vector<Tensor> backward(const Tensor& grad_output) override {
+        return {unsqueeze(grad_output, static_cast<std::int64_t>(dim_))};
+    }
+    std::string name() const override { return "SqueezeBackward"; }
+
+private:
+    std::size_t dim_;
+};
+
+class UnsqueezeNode : public Node {
+public:
+    UnsqueezeNode(const Tensor& x, std::size_t dim) : dim_(dim) {
+        inputs_.push_back(x.impl());
+    }
+    std::vector<Tensor> backward(const Tensor& grad_output) override {
+        return {squeeze(grad_output, static_cast<std::int64_t>(dim_))};
+    }
+    std::string name() const override { return "UnsqueezeBackward"; }
+
+private:
+    std::size_t dim_;
+};
+
+class SliceNode : public Node {
+public:
+    SliceNode(const Tensor& x, std::size_t dim, std::size_t start)
+        : input_shape_(x.shape()), dim_(dim), start_(start) {
+        inputs_.push_back(x.impl());
+    }
+    std::vector<Tensor> backward(const Tensor& grad_output) override {
+        Tensor grad_in = Tensor::zeros(input_shape_, false);
+        Scalar* dst = grad_in.data();
+        const Strides dst_strides = compute_contiguous_strides(input_shape_);
+        const Shape& g_shape = grad_output.shape();
+        const Strides& g_strides = grad_output.strides();
+        const Scalar* g_base = grad_output.storage()->data();
+        std::size_t g_off = grad_output.offset();
+        std::size_t n = grad_output.numel();
+        for (std::size_t i = 0; i < n; ++i) {
+            std::size_t rem = i;
+            std::ptrdiff_t in_off = 0;
+            std::ptrdiff_t gout_off = static_cast<std::ptrdiff_t>(g_off);
+            for (std::size_t d = g_shape.size(); d > 0; --d) {
+                std::size_t ax = d - 1;
+                std::size_t coord = rem % g_shape[ax];
+                rem /= g_shape[ax];
+                gout_off += static_cast<std::ptrdiff_t>(coord) * g_strides[ax];
+                std::size_t in_coord = (ax == dim_) ? (coord + start_) : coord;
+                in_off += static_cast<std::ptrdiff_t>(in_coord) * dst_strides[ax];
+            }
+            dst[in_off] = g_base[gout_off];
+        }
+        return {grad_in};
+    }
+    std::string name() const override { return "SliceBackward"; }
+
+private:
+    Shape input_shape_;
+    std::size_t dim_;
+    std::size_t start_;
+};
+
 }
 
 Tensor unbroadcast(const Tensor& grad, const Shape& target_shape) {
@@ -818,6 +935,238 @@ Tensor max(const Tensor& x, std::int64_t dim, bool keepdim) {
                     true);
     }
     return out;
+}
+
+Tensor reshape(const Tensor& x, const std::vector<std::int64_t>& new_shape) {
+    std::size_t total = x.numel();
+    Shape target(new_shape.size(), 0);
+    int infer_idx = -1;
+    std::size_t known_prod = 1;
+
+    for (std::size_t i = 0; i < new_shape.size(); ++i) {
+        if (new_shape[i] == -1) {
+            if (infer_idx != -1) {
+                throw std::invalid_argument("reshape: can only specify one unknown dimension (-1)");
+            }
+            infer_idx = static_cast<int>(i);
+        } else if (new_shape[i] < 0) {
+            throw std::invalid_argument("reshape: invalid negative dimension");
+        } else {
+            target[i] = static_cast<std::size_t>(new_shape[i]);
+            known_prod *= target[i];
+        }
+    }
+
+    if (infer_idx != -1) {
+        if (known_prod == 0 || total % known_prod != 0) {
+            throw std::invalid_argument("reshape: cannot infer dimension for numel=" +
+                                        std::to_string(total));
+        }
+        target[static_cast<std::size_t>(infer_idx)] = total / known_prod;
+    } else if (known_prod != total) {
+        throw std::invalid_argument("reshape: cannot reshape tensor of numel=" +
+                                    std::to_string(total) + " into " + format_shape(target));
+    }
+
+    Tensor base = x;
+    if (!x.is_contiguous()) {
+        NoGradGuard ng;
+        base = x.clone();
+    }
+
+    bool req_grad = GradMode::is_enabled() && x.requires_grad();
+    auto impl = make_intrusive<TensorImpl>(
+        base.storage(),
+        target,
+        compute_contiguous_strides(target),
+        base.offset(),
+        req_grad,
+        req_grad ? std::make_shared<ReshapeNode>(x) : nullptr);
+    return Tensor(std::move(impl));
+}
+
+Tensor transpose(const Tensor& x, std::int64_t dim0, std::int64_t dim1) {
+    std::size_t d0 = normalize_dim(dim0, x.ndim());
+    std::size_t d1 = normalize_dim(dim1, x.ndim());
+    Shape new_shape = x.shape();
+    Strides new_strides = x.strides();
+    std::swap(new_shape[d0], new_shape[d1]);
+    std::swap(new_strides[d0], new_strides[d1]);
+
+    bool req_grad = GradMode::is_enabled() && x.requires_grad();
+    auto impl = make_intrusive<TensorImpl>(
+        x.storage(),
+        std::move(new_shape),
+        std::move(new_strides),
+        x.offset(),
+        req_grad,
+        req_grad ? std::make_shared<TransposeNode>(x, d0, d1) : nullptr);
+    return Tensor(std::move(impl));
+}
+
+Tensor t(const Tensor& x) {
+    if (x.ndim() != 2) {
+        throw std::invalid_argument("t() expects a 2-D tensor, got " + format_shape(x.shape()));
+    }
+    return transpose(x, 0, 1);
+}
+
+Tensor permute(const Tensor& x, const std::vector<std::int64_t>& dims) {
+    if (dims.size() != x.ndim()) {
+        throw std::invalid_argument("permute: dims length must match tensor ndim");
+    }
+    std::vector<std::size_t> norm_dims(dims.size());
+    std::vector<bool> seen(dims.size(), false);
+    for (std::size_t i = 0; i < dims.size(); ++i) {
+        std::size_t d = normalize_dim(dims[i], x.ndim());
+        if (seen[d]) {
+            throw std::invalid_argument("permute: duplicate dimension in dims");
+        }
+        seen[d] = true;
+        norm_dims[i] = d;
+    }
+
+    Shape new_shape(dims.size());
+    Strides new_strides(dims.size());
+    for (std::size_t i = 0; i < dims.size(); ++i) {
+        new_shape[i] = x.shape()[norm_dims[i]];
+        new_strides[i] = x.strides()[norm_dims[i]];
+    }
+
+    bool req_grad = GradMode::is_enabled() && x.requires_grad();
+    auto impl = make_intrusive<TensorImpl>(
+        x.storage(),
+        std::move(new_shape),
+        std::move(new_strides),
+        x.offset(),
+        req_grad,
+        req_grad ? std::make_shared<PermuteNode>(x, norm_dims) : nullptr);
+    return Tensor(std::move(impl));
+}
+
+Tensor squeeze(const Tensor& x, std::int64_t dim) {
+    std::size_t d = normalize_dim(dim, x.ndim());
+    if (x.shape()[d] != 1) {
+        throw std::invalid_argument("squeeze: dimension " + std::to_string(d) +
+                                    " has size " + std::to_string(x.shape()[d]) + " != 1");
+    }
+    Shape new_shape;
+    Strides new_strides;
+    for (std::size_t i = 0; i < x.ndim(); ++i) {
+        if (i != d) {
+            new_shape.push_back(x.shape()[i]);
+            new_strides.push_back(x.strides()[i]);
+        }
+    }
+    bool req_grad = GradMode::is_enabled() && x.requires_grad();
+    auto impl = make_intrusive<TensorImpl>(
+        x.storage(),
+        std::move(new_shape),
+        std::move(new_strides),
+        x.offset(),
+        req_grad,
+        req_grad ? std::make_shared<SqueezeNode>(x, d) : nullptr);
+    return Tensor(std::move(impl));
+}
+
+Tensor unsqueeze(const Tensor& x, std::int64_t dim) {
+    std::size_t new_ndim = x.ndim() + 1;
+    std::size_t d = normalize_dim(dim, new_ndim);
+    Shape new_shape;
+    Strides new_strides;
+    new_shape.reserve(new_ndim);
+    new_strides.reserve(new_ndim);
+
+    for (std::size_t i = 0; i < d; ++i) {
+        new_shape.push_back(x.shape()[i]);
+        new_strides.push_back(x.strides()[i]);
+    }
+    new_shape.push_back(1);
+    std::ptrdiff_t inserted_stride =
+        (d < x.ndim()) ? (static_cast<std::ptrdiff_t>(x.shape()[d]) * x.strides()[d]) : 1;
+    new_strides.push_back(inserted_stride);
+    for (std::size_t i = d; i < x.ndim(); ++i) {
+        new_shape.push_back(x.shape()[i]);
+        new_strides.push_back(x.strides()[i]);
+    }
+
+    bool req_grad = GradMode::is_enabled() && x.requires_grad();
+    auto impl = make_intrusive<TensorImpl>(
+        x.storage(),
+        std::move(new_shape),
+        std::move(new_strides),
+        x.offset(),
+        req_grad,
+        req_grad ? std::make_shared<UnsqueezeNode>(x, d) : nullptr);
+    return Tensor(std::move(impl));
+}
+
+Tensor slice(const Tensor& x, std::int64_t dim, std::size_t start, std::size_t end) {
+    std::size_t d = normalize_dim(dim, x.ndim());
+    if (start > end || end > x.shape()[d]) {
+        throw std::out_of_range("slice: invalid range [" + std::to_string(start) + ", " +
+                                std::to_string(end) + ") for dim size " +
+                                std::to_string(x.shape()[d]));
+    }
+    Shape new_shape = x.shape();
+    new_shape[d] = end - start;
+    std::size_t new_offset = static_cast<std::size_t>(
+        static_cast<std::ptrdiff_t>(x.offset()) +
+        static_cast<std::ptrdiff_t>(start) * x.strides()[d]);
+
+    bool req_grad = GradMode::is_enabled() && x.requires_grad();
+    auto impl = make_intrusive<TensorImpl>(
+        x.storage(),
+        std::move(new_shape),
+        x.strides(),
+        new_offset,
+        req_grad,
+        req_grad ? std::make_shared<SliceNode>(x, d, start) : nullptr);
+    return Tensor(std::move(impl));
+}
+
+Tensor Tensor::reshape(const std::vector<std::int64_t>& new_shape) const {
+    return ::autograd::reshape(*this, new_shape);
+}
+
+Tensor Tensor::transpose(std::int64_t dim0, std::int64_t dim1) const {
+    return ::autograd::transpose(*this, dim0, dim1);
+}
+
+Tensor Tensor::t() const {
+    return ::autograd::t(*this);
+}
+
+Tensor Tensor::permute(const std::vector<std::int64_t>& dims) const {
+    return ::autograd::permute(*this, dims);
+}
+
+Tensor Tensor::squeeze(std::int64_t dim) const {
+    return ::autograd::squeeze(*this, dim);
+}
+
+Tensor Tensor::unsqueeze(std::int64_t dim) const {
+    return ::autograd::unsqueeze(*this, dim);
+}
+
+Tensor Tensor::slice(std::int64_t dim, std::size_t start, std::size_t end) const {
+    return ::autograd::slice(*this, dim, start, end);
+}
+
+Tensor Tensor::sum() const {
+    return ::autograd::sum(*this);
+}
+
+Tensor Tensor::sum(std::int64_t dim, bool keepdim) const {
+    return ::autograd::sum(*this, dim, keepdim);
+}
+
+Tensor Tensor::mean() const {
+    return ::autograd::mean(*this);
+}
+
+Tensor Tensor::mean(std::int64_t dim, bool keepdim) const {
+    return ::autograd::mean(*this, dim, keepdim);
 }
 
 }
