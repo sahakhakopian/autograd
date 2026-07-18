@@ -332,6 +332,76 @@ public:
     std::string name() const override { return "OuterBackward"; }
 };
 
+class TraceNode : public Node {
+public:
+    explicit TraceNode(const Tensor& a) : n_(a.size(0)) {
+        inputs_.push_back(a.impl());
+    }
+
+    std::vector<Tensor> backward(const Tensor& grad_output) override {
+        return {mul(Tensor::eye(n_, false), grad_output.item())};
+    }
+
+    std::string name() const override { return "TraceBackward"; }
+
+private:
+    std::size_t n_;
+};
+
+class DiagNode : public Node {
+public:
+    explicit DiagNode(const Tensor& x) : input_shape_(x.shape()) {
+        inputs_.push_back(x.impl());
+    }
+
+    std::vector<Tensor> backward(const Tensor& grad_output) override {
+        if (input_shape_.size() == 1) {
+            std::size_t n = input_shape_[0];
+            Tensor grad_in = detail::make_contiguous_tensor({n}, false);
+            Scalar* dst = grad_in.data();
+            for (std::size_t i = 0; i < n; ++i) {
+                dst[i] = grad_output.at({i, i});
+            }
+            return {grad_in};
+        }
+        std::size_t m = input_shape_[0];
+        std::size_t n = input_shape_[1];
+        std::size_t k = std::min(m, n);
+        Tensor grad_in = Tensor::zeros({m, n}, false);
+        Scalar* dst = grad_in.data();
+        for (std::size_t i = 0; i < k; ++i) {
+            dst[i * n + i] = grad_output.at({i});
+        }
+        return {grad_in};
+    }
+
+    std::string name() const override { return "DiagBackward"; }
+
+private:
+    Shape input_shape_;
+};
+
+class NormNode : public Node {
+public:
+    NormNode(const Tensor& x, const Tensor& out) {
+        inputs_.push_back(x.impl());
+        save_for_backward(x);
+        save_for_backward(out);
+    }
+
+    std::vector<Tensor> backward(const Tensor& grad_output) override {
+        Tensor x = saved_tensors_[0].unpack();
+        Tensor out = saved_tensors_[1].unpack();
+        Scalar nval = out.item();
+        if (nval == 0.0) {
+            return {Tensor::zeros(x.shape(), false)};
+        }
+        return {mul(x, grad_output.item() / nval)};
+    }
+
+    std::string name() const override { return "NormBackward"; }
+};
+
 }
 
 Tensor matmul(const Tensor& a, const Tensor& b) {
@@ -395,6 +465,77 @@ Tensor outer(const Tensor& a, const Tensor& b) {
     }
     if (GradMode::is_enabled() && (a.requires_grad() || b.requires_grad())) {
         attach_linalg_node(out, std::make_shared<OuterNode>(a, b), true);
+    }
+    return out;
+}
+
+Tensor trace(const Tensor& a) {
+    if (a.ndim() != 2 || a.size(0) != a.size(1)) {
+        throw std::invalid_argument("trace requires a square 2-D tensor, got " +
+                                    format_shape(a.shape()));
+    }
+    std::size_t n = a.size(0);
+    Scalar acc = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        acc += a.at({i, i});
+    }
+    Tensor out = Tensor::scalar(acc, false);
+    if (GradMode::is_enabled() && a.requires_grad()) {
+        attach_linalg_node(out, std::make_shared<TraceNode>(a), true);
+    }
+    return out;
+}
+
+Tensor diag(const Tensor& x) {
+    if (x.ndim() == 1) {
+        std::size_t n = x.size(0);
+        Tensor out = Tensor::zeros({n, n}, false);
+        Scalar* dst = out.data();
+        for (std::size_t i = 0; i < n; ++i) {
+            dst[i * n + i] = x.at({i});
+        }
+        if (GradMode::is_enabled() && x.requires_grad()) {
+            attach_linalg_node(out, std::make_shared<DiagNode>(x), true);
+        }
+        return out;
+    }
+    if (x.ndim() == 2) {
+        std::size_t k = std::min(x.size(0), x.size(1));
+        Tensor out = detail::make_contiguous_tensor({k}, false);
+        Scalar* dst = out.data();
+        for (std::size_t i = 0; i < k; ++i) {
+            dst[i] = x.at({i, i});
+        }
+        if (GradMode::is_enabled() && x.requires_grad()) {
+            attach_linalg_node(out, std::make_shared<DiagNode>(x), true);
+        }
+        return out;
+    }
+    throw std::invalid_argument("diag requires a 1-D or 2-D tensor, got " +
+                                format_shape(x.shape()));
+}
+
+Tensor norm(const Tensor& x, Scalar eps) {
+    Scalar sq_sum = 0.0;
+    std::size_t n = x.numel();
+    if (x.is_contiguous()) {
+        const Scalar* ptr = x.data();
+        for (std::size_t i = 0; i < n; ++i) {
+            sq_sum += ptr[i] * ptr[i];
+        }
+    } else {
+        const Scalar* base = x.storage()->data();
+        const auto& sh = x.shape();
+        const auto& st = x.strides();
+        std::size_t off = x.offset();
+        for (std::size_t i = 0; i < n; ++i) {
+            Scalar v = base[detail::flat_to_offset(i, sh, st, off)];
+            sq_sum += v * v;
+        }
+    }
+    Tensor out = Tensor::scalar(std::sqrt(sq_sum + eps), false);
+    if (GradMode::is_enabled() && x.requires_grad()) {
+        attach_linalg_node(out, std::make_shared<NormNode>(x, out), true);
     }
     return out;
 }
