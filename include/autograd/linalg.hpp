@@ -18,4 +18,8 @@ Tensor diag(const Tensor& x);
 
 Tensor norm(const Tensor& x, Scalar eps = 0.0);
 
+Tensor solve(const Tensor& a, const Tensor& b);
+
+Tensor inv(const Tensor& a);
+
 }

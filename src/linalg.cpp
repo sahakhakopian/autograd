@@ -402,6 +402,144 @@ public:
     std::string name() const override { return "NormBackward"; }
 };
 
+Tensor lu_solve_raw(const Tensor& a, const Tensor& b, bool trans_a = false) {
+    if (a.ndim() != 2 || a.size(0) != a.size(1)) {
+        throw std::invalid_argument("solve: A must be a square 2-D matrix, got " +
+                                    format_shape(a.shape()));
+    }
+    std::size_t n = a.size(0);
+    bool b_is_1d = (b.ndim() == 1);
+    if (!b_is_1d && b.ndim() != 2) {
+        throw std::invalid_argument("solve: B must be 1-D or 2-D, got " +
+                                    format_shape(b.shape()));
+    }
+    if (b.size(0) != n) {
+        throw std::invalid_argument("solve: B row count " + std::to_string(b.size(0)) +
+                                    " does not match A size " + std::to_string(n));
+    }
+    std::size_t k = b_is_1d ? 1 : b.size(1);
+
+    std::vector<Scalar> lu(n * n);
+    for (std::size_t i = 0; i < n; ++i) {
+        for (std::size_t j = 0; j < n; ++j) {
+            lu[i * n + j] = trans_a ? a.at({j, i}) : a.at({i, j});
+        }
+    }
+
+    std::vector<Scalar> rhs(n * k);
+    for (std::size_t i = 0; i < n; ++i) {
+        for (std::size_t j = 0; j < k; ++j) {
+            rhs[i * k + j] = b_is_1d ? b.at({i}) : b.at({i, j});
+        }
+    }
+
+    std::vector<std::size_t> piv(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        piv[i] = i;
+    }
+
+    for (std::size_t col = 0; col < n; ++col) {
+        std::size_t best_row = col;
+        Scalar best_abs = std::abs(lu[col * n + col]);
+        for (std::size_t r = col + 1; r < n; ++r) {
+            Scalar v = std::abs(lu[r * n + col]);
+            if (v > best_abs) {
+                best_abs = v;
+                best_row = r;
+            }
+        }
+        if (best_abs < 1e-12) {
+            throw std::runtime_error("solve/inv: matrix is singular or nearly singular");
+        }
+        if (best_row != col) {
+            for (std::size_t j = 0; j < n; ++j) {
+                std::swap(lu[col * n + j], lu[best_row * n + j]);
+            }
+            for (std::size_t j = 0; j < k; ++j) {
+                std::swap(rhs[col * k + j], rhs[best_row * k + j]);
+            }
+            std::swap(piv[col], piv[best_row]);
+        }
+
+        Scalar diag_val = lu[col * n + col];
+        for (std::size_t r = col + 1; r < n; ++r) {
+            Scalar factor = lu[r * n + col] / diag_val;
+            lu[r * n + col] = factor;
+            for (std::size_t j = col + 1; j < n; ++j) {
+                lu[r * n + j] -= factor * lu[col * n + j];
+            }
+            for (std::size_t j = 0; j < k; ++j) {
+                rhs[r * k + j] -= factor * rhs[col * k + j];
+            }
+        }
+    }
+
+    for (std::size_t idx = n; idx > 0; --idx) {
+        std::size_t r = idx - 1;
+        Scalar diag_val = lu[r * n + r];
+        for (std::size_t j = 0; j < k; ++j) {
+            Scalar acc = rhs[r * k + j];
+            for (std::size_t c = r + 1; c < n; ++c) {
+                acc -= lu[r * n + c] * rhs[c * k + j];
+            }
+            rhs[r * k + j] = acc / diag_val;
+        }
+    }
+
+    Shape out_shape = b_is_1d ? Shape{n} : Shape{n, k};
+    return Tensor::from_data(rhs, out_shape, false);
+}
+
+class SolveNode : public Node {
+public:
+    SolveNode(const Tensor& a, const Tensor& b, const Tensor& x, bool b_is_1d)
+        : b_is_1d_(b_is_1d) {
+        inputs_.push_back(a.impl());
+        inputs_.push_back(b.impl());
+        save_for_backward(a);
+        save_for_backward(x);
+    }
+
+    std::vector<Tensor> backward(const Tensor& grad_output) override {
+        Tensor a = saved_tensors_[0].unpack();
+        Tensor x = saved_tensors_[1].unpack();
+
+        Tensor db = lu_solve_raw(a, grad_output, true);
+        Tensor da;
+        if (inputs_[0]->requires_grad()) {
+            if (b_is_1d_) {
+                da = neg(outer(db, x));
+            } else {
+                da = neg(matmul_forward_raw(db, transpose(x, 0, 1)));
+            }
+        }
+        return {da, inputs_[1]->requires_grad() ? db : Tensor()};
+    }
+
+    std::string name() const override { return "SolveBackward"; }
+
+private:
+    bool b_is_1d_;
+};
+
+class InvNode : public Node {
+public:
+    InvNode(const Tensor& a, const Tensor& y) {
+        inputs_.push_back(a.impl());
+        save_for_backward(y);
+    }
+
+    std::vector<Tensor> backward(const Tensor& grad_output) override {
+        Tensor y = saved_tensors_[0].unpack();
+        Tensor y_t = transpose(y, 0, 1);
+        Tensor tmp = matmul_forward_raw(y_t, grad_output);
+        Tensor da = neg(matmul_forward_raw(tmp, y_t));
+        return {da};
+    }
+
+    std::string name() const override { return "InvBackward"; }
+};
+
 }
 
 Tensor matmul(const Tensor& a, const Tensor& b) {
@@ -536,6 +674,28 @@ Tensor norm(const Tensor& x, Scalar eps) {
     Tensor out = Tensor::scalar(std::sqrt(sq_sum + eps), false);
     if (GradMode::is_enabled() && x.requires_grad()) {
         attach_linalg_node(out, std::make_shared<NormNode>(x, out), true);
+    }
+    return out;
+}
+
+Tensor solve(const Tensor& a, const Tensor& b) {
+    Tensor out = lu_solve_raw(a, b, false);
+    if (GradMode::is_enabled() && (a.requires_grad() || b.requires_grad())) {
+        attach_linalg_node(
+            out, std::make_shared<SolveNode>(a, b, out, b.ndim() == 1), true);
+    }
+    return out;
+}
+
+Tensor inv(const Tensor& a) {
+    if (a.ndim() != 2 || a.size(0) != a.size(1)) {
+        throw std::invalid_argument("inv requires a square 2-D matrix, got " +
+                                    format_shape(a.shape()));
+    }
+    Tensor eye_n = Tensor::eye(a.size(0), false);
+    Tensor out = lu_solve_raw(a, eye_n, false);
+    if (GradMode::is_enabled() && a.requires_grad()) {
+        attach_linalg_node(out, std::make_shared<InvNode>(a, out), true);
     }
     return out;
 }
