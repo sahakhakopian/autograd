@@ -61,6 +61,39 @@ TEST("Linalg: dot, outer, trace, diag, norm gradcheck") {
     gradcheck([](const std::vector<Tensor>& xs) { return diag(xs[0]); }, u_in);
 }
 
+TEST("Linalg: solve and inv forward accuracy and gradcheck") {
+    manual_seed(104);
+
+    auto base = Tensor::randn({4, 4}, 0.0, 0.3, false);
+    auto a = Tensor::from_data(add(mul(Tensor::eye(4, false), 3.0), base).to_vector(), {4, 4}, true);
+    auto b2d = Tensor::randn({4, 2}, 0.0, 1.0, true);
+    auto b1d = Tensor::randn({4}, 0.0, 1.0, true);
+
+    auto x2d = solve(a, b2d);
+    auto residual = sub(matmul(a, x2d), b2d);
+    for (Scalar r : residual.to_vector()) {
+        EXPECT_NEAR(r, 0.0, 1e-12);
+    }
+
+    auto a_inv = inv(a);
+    auto prod = matmul(a, a_inv);
+    auto eye4 = Tensor::eye(4, false);
+    for (std::size_t i = 0; i < 4; ++i) {
+        for (std::size_t j = 0; j < 4; ++j) {
+            EXPECT_NEAR(prod.at({i, j}), eye4.at({i, j}), 1e-12);
+        }
+    }
+
+    std::vector<Tensor> s2_in = {a, b2d};
+    gradcheck([](const std::vector<Tensor>& xs) { return solve(xs[0], xs[1]); }, s2_in);
+
+    std::vector<Tensor> s1_in = {a, b1d};
+    gradcheck([](const std::vector<Tensor>& xs) { return solve(xs[0], xs[1]); }, s1_in);
+
+    std::vector<Tensor> inv_in = {a};
+    gradcheck([](const std::vector<Tensor>& xs) { return inv(xs[0]); }, inv_in);
+}
+
 int main() {
     return autograd::test::run_all_tests();
 }
