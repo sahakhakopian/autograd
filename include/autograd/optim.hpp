@@ -43,4 +43,70 @@ private:
     std::vector<Tensor> velocity_;
 };
 
+class Adam : public Optimizer {
+public:
+    Adam(std::vector<Tensor> params,
+         Scalar lr = 1e-3,
+         Scalar beta1 = 0.9,
+         Scalar beta2 = 0.999,
+         Scalar eps = 1e-8,
+         Scalar weight_decay = 0.0);
+
+    void step() override;
+
+private:
+    Scalar beta1_;
+    Scalar beta2_;
+    Scalar eps_;
+    Scalar weight_decay_;
+    std::size_t step_count_ = 0;
+    std::vector<Tensor> m_;
+    std::vector<Tensor> v_;
+};
+
+class AdamW : public Optimizer {
+public:
+    AdamW(std::vector<Tensor> params,
+          Scalar lr = 1e-3,
+          Scalar beta1 = 0.9,
+          Scalar beta2 = 0.999,
+          Scalar eps = 1e-8,
+          Scalar weight_decay = 1e-2);
+
+    void step() override;
+
+private:
+    Scalar beta1_;
+    Scalar beta2_;
+    Scalar eps_;
+    Scalar weight_decay_;
+    std::size_t step_count_ = 0;
+    std::vector<Tensor> m_;
+    std::vector<Tensor> v_;
+};
+
+class RMSprop : public Optimizer {
+public:
+    RMSprop(std::vector<Tensor> params,
+            Scalar lr = 1e-2,
+            Scalar alpha = 0.99,
+            Scalar eps = 1e-8,
+            Scalar weight_decay = 0.0,
+            Scalar momentum = 0.0);
+
+    void step() override;
+
+private:
+    Scalar alpha_;
+    Scalar eps_;
+    Scalar weight_decay_;
+    Scalar momentum_;
+    std::vector<Tensor> sq_avg_;
+    std::vector<Tensor> buf_;
+};
+
+Scalar clip_grad_norm(const std::vector<Tensor>& params,
+                      Scalar max_norm,
+                      Scalar eps = 1e-6);
+
 }
