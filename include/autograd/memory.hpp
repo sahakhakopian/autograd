@@ -215,11 +215,19 @@ public:
     std::size_t capacity_bytes() const noexcept { return capacity_bytes_; }
     MemoryPool* pool() const noexcept { return pool_; }
 
+    std::uint64_t version() const noexcept {
+        return version_.load(std::memory_order_relaxed);
+    }
+    void bump_version() noexcept {
+        version_.fetch_add(1, std::memory_order_relaxed);
+    }
+
 private:
     Scalar* data_ = nullptr;
     std::size_t size_ = 0;
     std::size_t capacity_bytes_ = 0;
     MemoryPool* pool_ = nullptr;
+    std::atomic<std::uint64_t> version_{0};
 };
 
 }
