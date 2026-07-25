@@ -46,6 +46,25 @@ private:
     Tensor bias_;
 };
 
+class LayerNorm : public Module {
+public:
+    explicit LayerNorm(std::size_t normalized_dim, Scalar eps = 1e-5);
+
+    Tensor forward(const Tensor& input) const override;
+    std::vector<Tensor> parameters() const override;
+
+    Tensor& gamma() noexcept { return gamma_; }
+    const Tensor& gamma() const noexcept { return gamma_; }
+    Tensor& beta() noexcept { return beta_; }
+    const Tensor& beta() const noexcept { return beta_; }
+
+private:
+    std::size_t normalized_dim_;
+    Scalar eps_;
+    Tensor gamma_;
+    Tensor beta_;
+};
+
 class ReLU : public Module {
 public:
     Tensor forward(const Tensor& input) const override;

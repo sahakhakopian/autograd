@@ -41,6 +41,33 @@ std::vector<Tensor> Linear::parameters() const {
     return {weight_};
 }
 
+LayerNorm::LayerNorm(std::size_t normalized_dim, Scalar eps)
+    : normalized_dim_(normalized_dim), eps_(eps) {
+    if (normalized_dim == 0) {
+        throw std::invalid_argument("LayerNorm: normalized_dim must be positive");
+    }
+    gamma_ = Tensor::ones({normalized_dim}, true);
+    beta_ = Tensor::zeros({normalized_dim}, true);
+}
+
+Tensor LayerNorm::forward(const Tensor& input) const {
+    if (input.ndim() < 1 || input.size(-1) != normalized_dim_) {
+        throw std::invalid_argument("LayerNorm: expected last dim " +
+                                    std::to_string(normalized_dim_) + ", got shape " +
+                                    format_shape(input.shape()));
+    }
+    Tensor mu = mean(input, -1, true);
+    Tensor diff = sub(input, mu);
+    Tensor var = mean(mul(diff, diff), -1, true);
+    Tensor inv_std = div(1.0, sqrt(add(var, eps_)));
+    Tensor norm_x = mul(diff, inv_std);
+    return add(mul(norm_x, gamma_), beta_);
+}
+
+std::vector<Tensor> LayerNorm::parameters() const {
+    return {gamma_, beta_};
+}
+
 Tensor ReLU::forward(const Tensor& input) const { return relu(input); }
 Tensor LeakyReLU::forward(const Tensor& input) const {
     return leaky_relu(input, negative_slope_);
