@@ -138,6 +138,104 @@ double evaluate_accuracy(const Sequential& model,
 
 }
 
-int main() {
-    return 0;
+int main(int argc, char** argv) {
+    std::filesystem::path data_dir = "data/mnist";
+    int epochs = 5;
+    std::size_t batch_size = 64;
+    std::size_t max_train = 0;
+    std::size_t max_test = 0;
+    Scalar lr = 3e-3;
+
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        if (arg == "--data-dir" && i + 1 < argc) {
+            data_dir = argv[++i];
+        } else if (arg == "--epochs" && i + 1 < argc) {
+            epochs = std::stoi(argv[++i]);
+        } else if (arg == "--batch-size" && i + 1 < argc) {
+            batch_size = static_cast<std::size_t>(std::stoul(argv[++i]));
+        } else if (arg == "--max-train" && i + 1 < argc) {
+            max_train = static_cast<std::size_t>(std::stoul(argv[++i]));
+        } else if (arg == "--max-test" && i + 1 < argc) {
+            max_test = static_cast<std::size_t>(std::stoul(argv[++i]));
+        } else if (arg == "--lr" && i + 1 < argc) {
+            lr = std::stod(argv[++i]);
+        }
+    }
+
+    auto train_img = data_dir / "train-images-idx3-ubyte";
+    auto train_lbl = data_dir / "train-labels-idx1-ubyte";
+    auto test_img = data_dir / "t10k-images-idx3-ubyte";
+    auto test_lbl = data_dir / "t10k-labels-idx1-ubyte";
+
+    for (const auto& p : {train_img, train_lbl, test_img, test_lbl}) {
+        if (!std::filesystem::exists(p)) {
+            std::cerr << "Missing required MNIST IDX file: " << p << "\n"
+                      << "Place train-images-idx3-ubyte, train-labels-idx1-ubyte, "
+                      << "t10k-images-idx3-ubyte, and t10k-labels-idx1-ubyte in "
+                      << data_dir << " (or pass --data-dir <path>).\n";
+            return 1;
+        }
+    }
+
+    manual_seed(2026);
+    MemoryPool::instance().trim();
+    MemoryPool::instance().reset_stats();
+
+    {
+        std::cout << "Loading MNIST IDX dataset from " << data_dir << "\n";
+        MnistDataset train_ds = load_idx_dataset(train_img, train_lbl, max_train);
+        MnistDataset test_ds = load_idx_dataset(test_img, test_lbl, max_test);
+
+        Sequential model;
+        model.add(std::make_shared<Linear>(784, 128));
+        model.add(std::make_shared<GELU>());
+        model.add(std::make_shared<Linear>(128, 64));
+        model.add(std::make_shared<GELU>());
+        model.add(std::make_shared<Linear>(64, 10));
+
+        AdamW optimizer(model.parameters(), lr, 0.9, 0.999, 1e-8, 1e-4);
+
+        std::vector<std::size_t> order(train_ds.num_samples);
+        std::iota(order.begin(), order.end(), 0);
+
+        for (int epoch = 1; epoch <= epochs; ++epoch) {
+            std::shuffle(order.begin(), order.end(), default_rng());
+            Scalar epoch_loss = 0.0;
+            std::size_t num_batches = 0;
+
+            for (std::size_t start = 0; start < train_ds.num_samples; start += batch_size) {
+                auto [bx, by] = gather_batch(train_ds, order, start, batch_size);
+                optimizer.zero_grad();
+                Tensor logits = model(bx);
+                Tensor loss = cross_entropy_loss(logits, by);
+                epoch_loss += loss.item();
+                ++num_batches;
+                loss.backward();
+                clip_grad_norm(model.parameters(), 5.0);
+                optimizer.step();
+            }
+
+            Scalar avg_loss = epoch_loss / static_cast<Scalar>(num_batches);
+            double train_acc = evaluate_accuracy(model, train_ds, batch_size);
+            double test_acc = evaluate_accuracy(model, test_ds, batch_size);
+            std::cout << "Epoch " << std::setw(2) << epoch << "/" << epochs
+                      << " | loss=" << std::fixed << std::setprecision(4) << avg_loss
+                      << " | train_acc=" << std::setprecision(1) << (train_acc * 100.0) << "%"
+                      << " | test_acc=" << (test_acc * 100.0) << "%\n";
+        }
+    }
+
+    PoolStats stats = MemoryPool::instance().stats();
+    std::cout << "\nMemoryPool stats after training scope cleanup:\n"
+              << "  total_allocations  = " << stats.total_allocations << "\n"
+              << "  pool_hits          = " << stats.pool_hits << "\n"
+              << "  pool_misses        = " << stats.pool_misses << "\n"
+              << "  hit_rate           = " << std::fixed << std::setprecision(2)
+              << (stats.hit_rate() * 100.0) << "%\n"
+              << "  peak_active_bytes  = " << stats.peak_active_bytes << "\n"
+              << "  cached_bytes       = " << stats.cached_bytes << "\n"
+              << "  active_allocations = " << stats.active_allocations << "\n";
+
+    return (stats.active_allocations == 0) ? 0 : 1;
 }
