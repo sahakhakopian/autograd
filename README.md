@@ -1,6 +1,6 @@
 # autograd
 
-A reverse-mode autodiff engine written from scratch in C++20 with a small neural network library built on top of it.
+A reverse-mode autodiff engine written from scratch in C++ 20 with a small neural network library built on top of it.
 Some features include: dynamic computation graphs, strided N-D tensors, linear algebra primitives, neural network layers, gradient optimizers, and pooled intrusive-refcounted memory management.
 
 ### Building & Running Tests
